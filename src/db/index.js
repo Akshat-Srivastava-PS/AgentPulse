@@ -204,6 +204,19 @@ function initSchema(db) {
       event_id TEXT PRIMARY KEY,
       received_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      scope TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      response_body TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (scope, idempotency_key)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
   `);
 
   addColumnIfMissing(db, 'agent_clients', 'stripe_customer_id', 'TEXT');
@@ -704,9 +717,17 @@ export function getActiveIncidents(serviceSlug = null) {
   return db.prepare('SELECT i.*, s.name as service_name FROM incidents i JOIN services s ON i.service_slug = s.slug WHERE i.resolved_at IS NULL ORDER BY i.started_at DESC').all();
 }
 
-export function getRecentIncidents(limit = 20) {
+export function getRecentIncidents(limit = 20, offset = 0) {
   const db = getDb();
-  return db.prepare('SELECT i.*, s.name as service_name FROM incidents i JOIN services s ON i.service_slug = s.slug ORDER BY i.started_at DESC LIMIT ?').all(limit);
+  return db.prepare('SELECT i.*, s.name as service_name FROM incidents i JOIN services s ON i.service_slug = s.slug ORDER BY i.started_at DESC LIMIT ? OFFSET ?').all(limit, offset);
+}
+
+export function countIncidents(activeOnly = false) {
+  const db = getDb();
+  const row = activeOnly
+    ? db.prepare('SELECT count(*) as count FROM incidents WHERE resolved_at IS NULL').get()
+    : db.prepare('SELECT count(*) as count FROM incidents').get();
+  return row.count;
 }
 
 export function createIncident({ id, service_slug, severity, affected_scope, agent_summary, agent_hint }) {
@@ -1518,4 +1539,53 @@ export function getSystemMetrics() {
     requests_today: totalRequestsToday,
     estimated_tokens_saved: (countedToday + notModifiedToday) * TOKENS_SAVED_PER_CHECK
   };
+}
+
+// --- Idempotency-Key support (write operations) ---
+// A client that sends an Idempotency-Key header on a write gets
+// exactly-once semantics for 24 hours: the first successful (2xx)
+// response is stored under (scope, key) — scope is the authenticated
+// agent id, or 'anon' for unauthenticated writes like registration —
+// and a retry with the same key and an identical request fingerprint
+// replays the stored response instead of re-executing. Reusing a key
+// with a different request is a 409 at the HTTP layer. Only 2xx
+// responses are stored, so a failed attempt (400/401/429/5xx) can be
+// retried with the same key. Records live in the same SQLite database
+// as everything else, so on ephemeral-disk deployments they last until
+// the next redeploy/restart or the 24h TTL, whichever comes first.
+
+export const IDEMPOTENCY_TTL_SECONDS = 24 * 3600;
+
+/**
+ * The stored idempotency record for (scope, key), or null when there is
+ * none or it has expired (expired rows are deleted on sight).
+ */
+export function getIdempotencyRecord(scope, key) {
+  const db = getDb();
+  const row = db.prepare(
+    'SELECT scope, idempotency_key, fingerprint, status_code, response_body, created_at, expires_at FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?'
+  ).get(scope, key);
+  if (!row) return null;
+  if (row.expires_at <= new Date().toISOString()) {
+    db.prepare('DELETE FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?').run(scope, key);
+    return null;
+  }
+  return row;
+}
+
+/**
+ * Store the successful response for (scope, key). INSERT OR REPLACE so
+ * a re-execution after expiry overwrites cleanly; expired rows across
+ * all scopes are pruned opportunistically on each store.
+ */
+export function storeIdempotencyRecord({ scope, key, fingerprint, status_code, response_body }) {
+  const db = getDb();
+  const now = new Date();
+  const expires = new Date(now.getTime() + IDEMPOTENCY_TTL_SECONDS * 1000);
+  db.prepare(`
+    INSERT OR REPLACE INTO idempotency_keys
+      (scope, idempotency_key, fingerprint, status_code, response_body, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(scope, key, fingerprint, status_code, response_body, now.toISOString(), expires.toISOString());
+  db.prepare('DELETE FROM idempotency_keys WHERE expires_at <= ?').run(now.toISOString());
 }

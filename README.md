@@ -208,7 +208,7 @@ The public dashboard at `/` renders **only live-derived data** — a deliberate 
 | :--- | :--- | :--- |
 | Discovery | `GET /llms.txt`, `GET /llms-full.txt` | Plain-text capability map for LLM/agent ingestion. |
 | Discovery | `GET /openapi.json` | OpenAPI 3.1 schema for automated tool ingestion. |
-| Dashboard | `GET /` | Human-facing web dashboard (service grid with per-service incident badges, incident breakdown, telemetry form). |
+| Dashboard | `GET /` | Human-facing web dashboard (service grid with per-service incident badges, incident breakdown, telemetry form). Carries schema.org JSON-LD (`WebAPI` + `SoftwareApplication` with plan offers) for machine discovery. |
 | Onboarding | `POST /v1/agents/register` | Zero-CAPTCHA registration → free-tier API key (100 req/day). |
 | Status | `GET /v1/status/{service}` | Compact health verdict (< 150 tokens), ETag/304 supported. |
 | Status | `GET /v1/services`, `GET /v1/incidents`, `GET /v1/metrics` | Catalog (37 services), incident list, aggregate metrics. |
@@ -226,6 +226,12 @@ The public dashboard at `/` renders **only live-derived data** — a deliberate 
 | SDK | npm `@sriakshat/agentpulse` (source in `sdk/`) | Zero-dependency JavaScript client, published on npm. |
 
 **MCP tools (5):** `check_dependency_health` (batch status), `get_service_status` (single service), `lookup_breaking_changes` (recent changes for a service), `get_my_impact` (manifest-wide affected verdicts), `report_outage_signal` (crowdsourced telemetry; identified caller required). Identity is read from the `Authorization: Bearer <api key>` header (an `api_key` tool argument is accepted as a fallback).
+
+**Idempotency-Key (safe write retries):** `POST /v1/agents/register`, `PUT /v1/agents/me/dependencies`, `POST /v1/agents/me/webhooks`, `POST /v1/preflight`, `POST /v1/telemetry/report`, and `POST /v1/synthetic/probe` accept an `Idempotency-Key: <uuid>` header. The first successful (2xx) response is stored for 24 hours scoped to the agent (anonymous for registration); a retry with the same key and an identical request replays it with `Idempotency-Replayed: true` — no re-execution, no quota consumed, no duplicate agent/webhook/signal. Reusing a key for a different request returns 409. Requests without the header behave as before.
+
+**Pagination:** `GET /v1/services` and `GET /v1/incidents` accept `?limit=` (1–500) and `?offset=` (≥ 0), returning `count` (this page), `total`, `limit`, `offset`, and `has_more` alongside the items. Omitting both preserves the historical defaults (full catalog; all active incidents, or 50 most recent with `active_only=false`).
+
+**CORS:** the public API serves wildcard CORS for agent access from any origin; the admin surface (`/v1/admin/*`, `/admin`) emits no CORS headers at all, on top of its bearer-token gate.
 
 ### MCP configuration
 

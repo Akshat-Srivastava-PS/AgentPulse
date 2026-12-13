@@ -55,6 +55,68 @@ function errorResponse(description) {
   };
 }
 
+// Idempotency-Key support on write operations: send an unguessable key
+// (a UUID) and a retry with the same key + identical request replays the
+// first successful response for 24h instead of re-executing. Only 2xx
+// responses are stored; reusing a key for a different request is a 409.
+const IDEMPOTENCY_KEY_PARAMETER = {
+  name: 'Idempotency-Key',
+  in: 'header',
+  required: false,
+  schema: { type: 'string', maxLength: 255, example: '9b2f8c1e-4a5d-4e6f-8a7b-1c2d3e4f5a6b' },
+  description: 'Optional exactly-once key for safe retries. The first successful (2xx) response is stored for 24 hours scoped to your agent (anonymous for registration); a retry with the same key and an identical request replays it with an `Idempotency-Replayed: true` header and does not re-execute or consume quota. Reusing the key for a different request returns 409. Use an unguessable value (UUID) — for registration the stored response contains your issued API key.'
+};
+
+const IDEMPOTENCY_CONFLICT_RESPONSE = {
+  description: 'Idempotency-Key already used for a different request. Use a fresh key for a new operation.',
+  content: {
+    'application/json': {
+      schema: {
+        type: 'object',
+        properties: {
+          error: { type: 'string' },
+          idempotency_key: { type: 'string' }
+        },
+        required: ['error']
+      }
+    }
+  }
+};
+
+const IDEMPOTENCY_REPLAYED_HEADER = {
+  'Idempotency-Replayed': {
+    schema: { type: 'string', enum: ['true'] },
+    description: 'Present (value `true`) when this response is a replay of the first successful response stored under your Idempotency-Key, rather than a fresh execution.'
+  }
+};
+
+// limit/offset pagination for list endpoints. Opt-in: omitting both
+// preserves the historical unpaginated response (plus additive
+// total/limit/offset/has_more metadata).
+const PAGINATION_PARAMETERS = [
+  {
+    name: 'limit',
+    in: 'query',
+    required: false,
+    schema: { type: 'integer', minimum: 1, maximum: 500 },
+    description: 'Maximum items to return (1-500). Omit for the endpoint default (all services; all active incidents, or 50 most recent with active_only=false).'
+  },
+  {
+    name: 'offset',
+    in: 'query',
+    required: false,
+    schema: { type: 'integer', minimum: 0, default: 0 },
+    description: 'Items to skip before returning results. Combine with limit to page through the full list; `has_more` in the response says whether another page exists.'
+  }
+];
+
+const PAGINATION_FIELDS = {
+  total: { type: 'integer', description: 'Total items matching the query, across all pages.' },
+  limit: { type: 'integer', description: 'Effective page size applied to this response.' },
+  offset: { type: 'integer', description: 'Offset applied to this response.' },
+  has_more: { type: 'boolean', description: 'True when more items exist beyond this page (offset + count < total).' }
+};
+
 export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
   return {
     openapi: '3.1.0',
@@ -97,7 +159,8 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Zero-CAPTCHA Self-Serve Agent Onboarding',
           operationId: 'registerAgent',
-          description: 'Registers an autonomous AI agent or bot and instantly issues a free-tier API key (100 req/day).',
+          description: 'Registers an autonomous AI agent or bot and instantly issues a free-tier API key (100 req/day). Supports Idempotency-Key: a retry with the same key and identical body returns the originally issued agent instead of registering a duplicate.',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           requestBody: {
             required: true,
             content: {
@@ -116,24 +179,32 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
           responses: {
             '201': {
               description: 'Agent successfully registered with API key',
+              headers: IDEMPOTENCY_REPLAYED_HEADER,
               content: {
                 'application/json': {
                   schema: {
                     type: 'object',
                     properties: {
-                      id: { type: 'string' },
-                      api_key: { type: 'string', example: 'agp_live_9a8b7c6d5e4f3a2b1c' },
-                      agent_name: { type: 'string' },
-                      operator_url: { type: 'string' },
-                      tier: { type: 'string', example: 'free_verified' },
-                      daily_quota: { type: 'integer', example: 100 },
-                      good_citizen_score: { type: 'integer', example: 100 }
+                      message: { type: 'string' },
+                      agent: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string' },
+                          api_key: { type: 'string', example: 'agp_live_9a8b7c6d5e4f3a2b1c', description: 'Shown at registration (and on an idempotent replay of it); only its hash is stored server-side.' },
+                          agent_name: { type: 'string' },
+                          operator_url: { type: 'string' },
+                          tier: { type: 'string', example: 'free_verified' },
+                          daily_quota: { type: 'integer', example: 100 },
+                          good_citizen_score: { type: 'integer', example: 100 }
+                        }
+                      }
                     }
                   }
                 }
               }
             },
-            '400': { description: 'Missing agent_name or invalid operator_url' }
+            '400': { description: 'Missing agent_name, invalid operator_url, or invalid Idempotency-Key header' },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE
           }
         }
       },
@@ -180,6 +251,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         put: {
           summary: 'Replace My Dependency Manifest',
           operationId: 'replaceMyDependencies',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Replace-all update of the authenticated agent\'s dependency manifest. Service slugs are validated against the monitored catalog; an unknown slug rejects the whole update with 400. An empty array clears the manifest. Each entry may declare `endpoints` — the operations the agent actually calls, as "METHOD /path" or "/path" strings (a declared path also covers its subpaths). When endpoints are declared, impact verdicts, the scope=mine feed, and change.detected webhooks only count breaking changes on matching operations for that service; entries without endpoints keep service-level relevance. Changes recorded before structured locations existed (location null) always count.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -213,9 +285,10 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
             }
           },
           responses: {
-            '200': { description: 'Manifest stored; returns the stored manifest', headers: RATE_LIMIT_HEADERS },
+            '200': { description: 'Manifest stored; returns the stored manifest', headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER } },
             '400': { description: 'Malformed body or unknown service slug (see unknown_service field)' },
             '401': { description: 'Missing or invalid API key' },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         }
@@ -284,6 +357,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Create a Webhook Subscription',
           operationId: 'createWebhook',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Registers a webhook for incident and breaking-change alerts (Step 4). Events: `incident.created`, `incident.resolved`, `change.detected` (default: all). `services` optionally restricts delivery to those service slugs (omit/null = all services; set it to your manifest services to get only alerts for your stack). The URL must be https:// — http:// is accepted only for localhost / 127.0.0.1 for development. The response includes the webhook `secret` — shown ONLY in this create response — used to verify the `X-AgentPulse-Signature: sha256=<HMAC-SHA256 hex of the raw request body, keyed with the secret>` header sent with every delivery. Deliveries are POSTed JSON `{ id, type, created_at, data }` with `X-AgentPulse-Event` and `X-AgentPulse-Delivery` headers, a 5s timeout, and up to 3 attempts (backoff via WEBHOOK_RETRY_DELAYS_MS). Counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -304,8 +378,8 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
           },
           responses: {
             '201': {
-              description: 'Webhook created; `secret` is present in this response only',
-              headers: RATE_LIMIT_HEADERS,
+              description: 'Webhook created; `secret` is present in this response only (and on an idempotent replay of the create)',
+              headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER },
               content: {
                 'application/json': {
                   schema: {
@@ -332,6 +406,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
             },
             '400': { description: 'Invalid URL (non-https off localhost), unknown event type, or unknown service slug' },
             '401': { description: 'Missing or invalid API key' },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         },
@@ -496,6 +571,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Batch Dependency Preflight Check',
           operationId: 'runPreflight',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Agent sends an array of dependencies before running a toolchain or workflow; receives a single pass/degraded/block verdict. When the caller is authenticated and has a stored dependency manifest (PUT /v1/agents/me/dependencies), each requested service that is in the manifest also carries a compact `impact` verdict: { affected, incident_ids, change_ids, reason } — affected means an active incident or a breaking change detected in the last 90 days touches that service. Authenticated calls count toward the daily quota (429 when exhausted); unauthenticated calls are open and uncounted but carry no impact verdicts.',
           requestBody: {
             required: true,
@@ -518,7 +594,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
           responses: {
             '200': {
               description: 'Batch preflight verdict and per-service breakdown',
-              headers: RATE_LIMIT_HEADERS,
+              headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER },
               content: {
                 'application/json': {
                   schema: {
@@ -537,6 +613,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
                 }
               }
             },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         }
@@ -650,22 +727,25 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         get: {
           summary: 'List All Monitored Services',
           operationId: 'listServices',
-          description: 'Returns full list of services, categories, last measured latency, and current health status.',
+          description: 'Returns the list of monitored services, categories, last measured latency, and current health status, ordered by name. Supports limit/offset pagination; omitting both returns the full catalog. `count` is the number of items in this page, `total` the catalog size, and `has_more` whether another page exists.',
+          parameters: PAGINATION_PARAMETERS,
           responses: {
             '200': {
-              description: 'List of tracked services',
+              description: 'List of tracked services (one page when limit/offset are given)',
               content: {
                 'application/json': {
                   schema: {
                     type: 'object',
                     properties: {
-                      count: { type: 'integer' },
+                      count: { type: 'integer', description: 'Items in this page' },
+                      ...PAGINATION_FIELDS,
                       services: { type: 'array', items: { type: 'object' } }
                     }
                   }
                 }
               }
             },
+            '400': errorResponse('Invalid limit or offset (limit: integer 1-500, offset: integer >= 0)'),
             '500': errorResponse('Internal server error')
           }
         }
@@ -674,30 +754,35 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         get: {
           summary: 'List Incidents',
           operationId: 'listIncidents',
-          description: 'Returns active and recent historical incidents across cloud providers.',
+          description: 'Returns incidents across cloud providers, newest first: active incidents by default, or recent history with active_only=false (50 most recent unless limit/offset page further). Supports limit/offset pagination; `count` is the number of items in this page, `total` the full match count, and `has_more` whether another page exists.',
           parameters: [
             {
               name: 'active_only',
               in: 'query',
               required: false,
-              schema: { type: 'boolean', default: true }
-            }
+              schema: { type: 'boolean', default: true },
+              description: 'true (default): only unresolved incidents. false: recent incident history including resolved.'
+            },
+            ...PAGINATION_PARAMETERS
           ],
           responses: {
             '200': {
-              description: 'List of incidents',
+              description: 'List of incidents (one page when limit/offset are given)',
               content: {
                 'application/json': {
                   schema: {
                     type: 'object',
                     properties: {
-                      count: { type: 'integer' },
+                      count: { type: 'integer', description: 'Items in this page' },
+                      ...PAGINATION_FIELDS,
+                      active_only: { type: 'boolean' },
                       incidents: { type: 'array', items: { type: 'object' } }
                     }
                   }
                 }
               }
             },
+            '400': errorResponse('Invalid limit or offset (limit: integer 1-500, offset: integer >= 0)'),
             '500': errorResponse('Internal server error')
           }
         }
@@ -706,6 +791,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Crowdsourced Outage Telemetry Report',
           operationId: 'reportOutageSignal',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Submit an observed 5xx error spike, timeout, or rate-limit anomaly. Reports are recorded and aggregated per service: when reports cluster (by default at least 5 reports from at least 3 distinct agents within 15 minutes), AgentPulse runs an out-of-cycle re-check of the provider\'s published OpenAPI spec, and raises a "behaviour changed, spec didn\'t" incident when the spec is unchanged. Step 3: a valid API key is required (writes must be attributable to an agent) and the report counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -726,9 +812,10 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
             }
           },
           responses: {
-            '202': { description: 'Outage signal recorded', headers: RATE_LIMIT_HEADERS },
+            '202': { description: 'Outage signal recorded', headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER } },
             '400': { description: 'Missing service, endpoint, or error_code' },
             '401': { description: 'Missing or invalid API key' },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         }
@@ -737,6 +824,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Trigger a Synthetic Health Probe',
           operationId: 'triggerSyntheticProbe',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Manually runs one synthetic probe against a service and records the result. Step 3: requires a valid API key (the trigger writes probe data) and counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -753,8 +841,9 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
             }
           },
           responses: {
-            '200': { description: 'Probe result', headers: RATE_LIMIT_HEADERS },
+            '200': { description: 'Probe result', headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER } },
             '401': { description: 'Missing or invalid API key' },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         }

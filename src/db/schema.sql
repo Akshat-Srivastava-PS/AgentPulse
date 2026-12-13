@@ -192,3 +192,24 @@ CREATE TABLE IF NOT EXISTS request_log (
 
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_request_log_agent ON request_log(agent_id, created_at DESC);
+
+-- 12. Idempotency Keys (write-operation exactly-once semantics)
+-- One row per (scope, Idempotency-Key) for the first successful (2xx)
+-- response to a write that carried the header. Scope is the authenticated
+-- agent id, or 'anon' for unauthenticated writes (registration). A retry
+-- with the same key and an identical request fingerprint replays
+-- status_code/response_body for 24h; the same key with a different
+-- fingerprint is rejected 409 at the HTTP layer. The runtime SQLite
+-- schema in src/db/index.js creates this with CREATE TABLE IF NOT EXISTS.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    scope VARCHAR(64) NOT NULL, -- agent id, or 'anon'
+    idempotency_key VARCHAR(255) NOT NULL,
+    fingerprint VARCHAR(64) NOT NULL, -- SHA-256 of method + path + raw body
+    status_code INT NOT NULL,
+    response_body TEXT NOT NULL, -- exact JSON body of the first 2xx response
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ NOT NULL, -- created_at + 24h
+    PRIMARY KEY (scope, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);

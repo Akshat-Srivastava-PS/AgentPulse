@@ -9,6 +9,9 @@ import {
   getAllServices,
   getActiveIncidents,
   getRecentIncidents,
+  countIncidents,
+  getIdempotencyRecord,
+  storeIdempotencyRecord,
   getBreakingChanges,
   getBreakingChangeById,
   registerAgentClient,
@@ -61,11 +64,18 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 
 // CORS & Security Headers
+// The public API is deliberately world-readable/writable by agents from
+// any origin, so it carries wildcard CORS. The admin surface (/v1/admin/*
+// and the /admin page) is the owner's alone: it gets NO CORS headers at
+// all, so browsers refuse cross-origin reads of admin responses even
+// though the bearer token remains the real gate. handleRequestInner
+// flags admin paths on res._adminPath before routing.
 function setCorsHeaders(res) {
+  if (res._adminPath) return;
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match, Mcp-Method, Mcp-Name, Mcp-Session-Id, MCP-Protocol-Version, User-Agent');
-  res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Good-Citizen-Score, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, Mcp-Session-Id, X-Request-Id');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match, Idempotency-Key, Mcp-Method, Mcp-Name, Mcp-Session-Id, MCP-Protocol-Version, User-Agent');
+  res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Good-Citizen-Score, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, Mcp-Session-Id, X-Request-Id, Idempotency-Replayed');
 }
 
 // JSON Helper
@@ -94,7 +104,19 @@ function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-
 }
 
 // Body Parser
+// The idempotency gate pre-reads the raw body of eligible writes (to
+// fingerprint the request) and caches it on req._rawBody; parsers below
+// consume the cache instead of the stream in that case.
 function parseJsonBody(req) {
+  if (Buffer.isBuffer(req._rawBody)) {
+    const body = req._rawBody.toString('utf8');
+    if (!body.trim()) return Promise.resolve({});
+    try {
+      return Promise.resolve(JSON.parse(body));
+    } catch {
+      return Promise.reject(new Error('Invalid JSON payload'));
+    }
+  }
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', chunk => {
@@ -119,6 +141,9 @@ function parseJsonBody(req) {
 // Raw Body Parser (Stripe webhook signature verification needs the exact
 // bytes Stripe sent — a parsed/re-serialized body would not verify)
 function parseRawBody(req) {
+  if (Buffer.isBuffer(req._rawBody)) {
+    return Promise.resolve(req._rawBody);
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let length = 0;
@@ -372,6 +397,157 @@ function consumeQuotaOrReject(res, agent) {
   return true;
 }
 
+// --- Idempotency-Key support on write operations ---
+// Clients that retry a write after a timeout or connection drop can
+// send an Idempotency-Key header to get exactly-once semantics: the
+// first successful (2xx) response is stored for 24 hours scoped to the
+// authenticated agent (or 'anon' for registration), and a retry with
+// the same key and an identical request replays that response — marked
+// with Idempotency-Replayed: true — without re-executing the handler or
+// consuming quota. Reusing a key for a *different* request is a 409.
+// Requests without the header behave exactly as before. Only 2xx
+// responses are stored, so a failed attempt can be retried under the
+// same key. Keys should be unguessable (e.g. a UUID): for anonymous
+// registration the stored response contains the issued API key, and
+// whoever presents the key + identical body within the TTL receives it.
+
+const IDEMPOTENT_WRITES = new Set([
+  'POST /v1/agents/register',
+  'PUT /v1/agents/me/dependencies',
+  'POST /v1/agents/me/webhooks',
+  'POST /v1/preflight',
+  'POST /v1/telemetry/report',
+  'POST /v1/synthetic/probe'
+]);
+
+/**
+ * Idempotency gate, run before routing for eligible writes carrying an
+ * Idempotency-Key header. Returns true when the request has been fully
+ * answered here (replay, 400, or 409) and routing must stop; false when
+ * the handler should execute (with response capture armed so a 2xx
+ * result is stored for future replays).
+ */
+async function idempotencyGate(req, res, method, pathname) {
+  if (!IDEMPOTENT_WRITES.has(`${method} ${pathname}`)) return false;
+  const rawKey = req.headers['idempotency-key'];
+  if (rawKey === undefined) return false;
+
+  const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (key.length === 0 || key.length > 255 || /[^\x21-\x7e]/.test(key)) {
+    sendJson(res, 400, {
+      error: 'Invalid Idempotency-Key header: expected 1-255 printable ASCII characters without spaces (a UUID is ideal).'
+    });
+    return true;
+  }
+
+  // Pre-read the body for the fingerprint; parseJsonBody consumes the
+  // cache, so handlers are unaffected.
+  try {
+    req._rawBody = await parseRawBody(req);
+  } catch {
+    sendJson(res, 400, { error: 'Invalid request body' });
+    return true;
+  }
+  const fingerprint = crypto.createHash('sha256')
+    .update(`${method}\n${pathname}\n`)
+    .update(req._rawBody)
+    .digest('hex');
+
+  const agent = authenticateRequest(req);
+  const scope = agent ? agent.id : 'anon';
+
+  let existing = null;
+  try {
+    existing = getIdempotencyRecord(scope, key);
+  } catch { /* idempotency storage must never break the write itself */ }
+
+  if (existing) {
+    if (existing.fingerprint !== fingerprint) {
+      sendJson(res, 409, {
+        error: 'Idempotency-Key already used for a different request. Use a fresh key for a new operation.',
+        idempotency_key: key
+      });
+      return true;
+    }
+    let storedBody;
+    try {
+      storedBody = JSON.parse(existing.response_body);
+    } catch {
+      storedBody = { error: 'Stored idempotent response was unreadable; retry with a fresh Idempotency-Key.' };
+      sendJson(res, 500, storedBody);
+      return true;
+    }
+    sendJson(res, existing.status_code, storedBody, {
+      'Idempotency-Replayed': 'true',
+      ...(agent ? rateLimitHeadersFor(agent) : {})
+    });
+    return true;
+  }
+
+  // First execution: capture the JSON response on its way out and store
+  // it if (and only if) it succeeds, so a later retry can replay it.
+  const originalEnd = res.end.bind(res);
+  let captured = '';
+  res.end = (chunk, ...rest) => {
+    try {
+      if (chunk) captured += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      if (res.statusCode >= 200 && res.statusCode < 300 && captured) {
+        // Validate it really is the JSON body sendJson produced before
+        // persisting it as a replayable response.
+        JSON.parse(captured);
+        storeIdempotencyRecord({
+          scope,
+          key,
+          fingerprint,
+          status_code: res.statusCode,
+          response_body: captured
+        });
+      }
+    } catch { /* storing must never break the response */ }
+    return originalEnd(chunk, ...rest);
+  };
+  return false;
+}
+
+// --- List pagination (limit/offset) ---
+// Additive and opt-in: without limit/offset the list endpoints return
+// exactly what they always returned, plus total/limit/offset/has_more
+// metadata. limit must be an integer 1-500, offset an integer >= 0;
+// anything else is a deterministic 400 rather than a silent clamp, so
+// agents notice malformed paging instead of paging wrong.
+const MAX_PAGE_LIMIT = 500;
+
+function parsePagination(searchParams) {
+  const rawLimit = searchParams.get('limit');
+  const rawOffset = searchParams.get('offset');
+  if (rawLimit === null && rawOffset === null) {
+    return { provided: false, limit: null, offset: 0 };
+  }
+  let limit = null;
+  let offset = 0;
+  if (rawLimit !== null) {
+    if (!/^\d+$/.test(rawLimit)) return { error: `Invalid limit '${rawLimit}': expected an integer between 1 and ${MAX_PAGE_LIMIT}.` };
+    limit = parseInt(rawLimit, 10);
+    if (limit < 1 || limit > MAX_PAGE_LIMIT) {
+      return { error: `Invalid limit '${rawLimit}': expected an integer between 1 and ${MAX_PAGE_LIMIT}.` };
+    }
+  }
+  if (rawOffset !== null) {
+    if (!/^\d+$/.test(rawOffset)) return { error: `Invalid offset '${rawOffset}': expected an integer >= 0.` };
+    offset = parseInt(rawOffset, 10);
+  }
+  return { provided: true, limit, offset };
+}
+
+function paginationFields(total, returned, limit, offset) {
+  return {
+    total,
+    limit,
+    offset,
+    has_more: offset + returned < total
+  };
+}
+
 // --- Owner visibility: request logging ---
 // Every /v1/* request (except the admin endpoints themselves) and every
 // MCP tools/call gets exactly one request_log row, written when the
@@ -460,6 +636,9 @@ async function handleRequestInner(req, res, logCtx) {
   const pathname = parsedUrl.pathname;
   const method = req.method.toUpperCase();
 
+  // Admin surface gets no CORS headers (see setCorsHeaders).
+  res._adminPath = pathname.startsWith('/v1/admin') || pathname === '/admin';
+
   // Handle OPTIONS Preflight
   if (method === 'OPTIONS') {
     setCorsHeaders(res);
@@ -468,6 +647,11 @@ async function handleRequestInner(req, res, logCtx) {
   }
 
   try {
+    // Idempotency-Key gate for eligible writes (replay / 400 / 409, or
+    // arm response capture and fall through to the handler).
+    if (await idempotencyGate(req, res, method, pathname)) {
+      return;
+    }
     // 1. Discovery Routes
     if (pathname === '/robots.txt' && method === 'GET') {
       // Agents are the intended users: allow search/user-triggered AI
@@ -944,24 +1128,38 @@ async function handleRequestInner(req, res, logCtx) {
       });
     }
 
-    // 7. List All Services: GET /v1/services
+    // 7. List All Services: GET /v1/services[?limit=&offset=]
     if (pathname === '/v1/services' && method === 'GET') {
-      const services = getAllServices();
+      const page = parsePagination(parsedUrl.searchParams);
+      if (page.error) return sendJson(res, 400, { error: page.error });
+      const all = getAllServices();
+      const limit = page.limit === null ? all.length : page.limit;
+      const services = all.slice(page.offset, page.offset + limit);
       return sendJson(res, 200, {
         count: services.length,
+        ...paginationFields(all.length, services.length, limit, page.offset),
         services
       });
     }
 
-    // 8. Incidents Feed: GET /v1/incidents
+    // 8. Incidents Feed: GET /v1/incidents[?limit=&offset=]
     if (pathname === '/v1/incidents' && method === 'GET') {
+      const page = parsePagination(parsedUrl.searchParams);
+      if (page.error) return sendJson(res, 400, { error: page.error });
       const statusParam = (parsedUrl.searchParams.get('status') || '').toLowerCase();
       const activeOnlyParam = parsedUrl.searchParams.get('active_only');
       // Support both ?status=active (used by the dashboard) and ?active_only=false
       const activeOnly = statusParam === 'active' || activeOnlyParam !== 'false';
-      const incidents = activeOnly ? getActiveIncidents() : getRecentIncidents(50);
+      const total = countIncidents(activeOnly);
+      // Defaults preserve the historical behaviour exactly: all active
+      // incidents, or the 50 most recent when active_only=false.
+      const limit = page.limit === null ? (activeOnly ? total : 50) : page.limit;
+      const incidents = activeOnly
+        ? getActiveIncidents().slice(page.offset, page.offset + limit)
+        : getRecentIncidents(limit, page.offset);
       return sendJson(res, 200, {
         count: incidents.length,
+        ...paginationFields(total, incidents.length, limit, page.offset),
         active_only: activeOnly,
         incidents
       });
