@@ -43,7 +43,7 @@ import { formatCompactStatusPayload } from './engine/normalizer.js';
 import { evaluatePreflight } from './engine/diffEngine.js';
 import { parseEndpointEntry, changeMatchesEndpoints } from './engine/endpoints.js';
 import { buildPlaybook } from './engine/playbooks.js';
-import { handleMcpRequest } from './mcp/server.js';
+import { handleMcpRequest, validateOutageSignal, checkSignalRateLimit } from './mcp/server.js';
 import { generateLlmsTxt, generateLlmsFullTxt } from './discovery/llms.js';
 import { generateOpenApiSchema } from './discovery/openapi.js';
 import { startIngestionWorker, eventBroadcaster, executeSyntheticProbe } from './workers/ingestion.js';
@@ -325,6 +325,20 @@ function rateLimitHeadersFor(agent) {
   };
 }
 
+// Anonymous/public responses are uncounted, but still carry rate-limit
+// headers advertising the free-tier quota (100 counted req/day once
+// identified) and the UTC-midnight reset, so agents can plan/back off.
+// Authenticated handlers overwrite these with the agent's real state.
+function anonymousRateLimitHeaders() {
+  const now = new Date();
+  const reset = Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) / 1000);
+  return {
+    'X-RateLimit-Limit': '100',
+    'X-RateLimit-Remaining': '100',
+    'X-RateLimit-Reset': String(reset)
+  };
+}
+
 function sendRateLimited(res, agent) {
   const state = getAgentQuotaState(agent.id);
   return sendJson(res, 429, {
@@ -428,7 +442,20 @@ export async function handleRequest(req, res) {
 }
 
 async function handleRequestInner(req, res, logCtx) {
-  const origin = `http://${req.headers.host || 'localhost:' + PORT}`;
+  // Public origin: https behind Render's proxy (x-forwarded-proto), https
+  // for any non-local host, http only for local development. This feeds
+  // the OpenAPI servers[].url and llms.txt links — agents generate
+  // clients from them, so plaintext here propagates everywhere.
+  const host = req.headers.host || 'localhost:' + PORT;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host);
+  const proto = forwardedProto === 'https' || forwardedProto === 'http'
+    ? forwardedProto
+    : (isLocalHost ? 'http' : 'https');
+  const origin = `${proto}://${host}`;
+  for (const [k, v] of Object.entries(anonymousRateLimitHeaders())) {
+    res.setHeader(k, v);
+  }
   const parsedUrl = new URL(req.url, origin);
   const pathname = parsedUrl.pathname;
   const method = req.method.toUpperCase();
@@ -442,6 +469,34 @@ async function handleRequestInner(req, res, logCtx) {
 
   try {
     // 1. Discovery Routes
+    if (pathname === '/robots.txt' && method === 'GET') {
+      // Agents are the intended users: allow search/user-triggered AI
+      // fetchers and training crawlers alike; point at sitemap + llms.txt.
+      const robots = [
+        '# AgentPulse — API & cloud status oracle for AI agents.',
+        '# Agents are welcome: see /llms.txt and /openapi.json.',
+        'User-agent: *',
+        'Allow: /',
+        '',
+        `Sitemap: ${origin}/sitemap.xml`,
+        ''
+      ].join('\n');
+      return sendText(res, 200, robots, 'text/plain; charset=utf-8', {
+        'Cache-Control': 'public, max-age=3600'
+      });
+    }
+
+    if (pathname === '/sitemap.xml' && method === 'GET') {
+      const urls = ['/', '/llms.txt', '/openapi.json'];
+      const sitemap = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+        urls.map(u => `  <url><loc>${origin}${u}</loc></url>`).join('\n') +
+        '\n</urlset>\n';
+      return sendText(res, 200, sitemap, 'application/xml; charset=utf-8', {
+        'Cache-Control': 'public, max-age=3600'
+      });
+    }
+
     if (pathname === '/llms.txt' && method === 'GET') {
       const txt = generateLlmsTxt(origin);
       return sendText(res, 200, txt, 'text/plain; charset=utf-8', {
@@ -924,19 +979,24 @@ async function handleRequestInner(req, res, logCtx) {
       if (!consumeQuotaOrReject(res, agent)) return;
 
       const body = await parseJsonBody(req);
-      const { service, endpoint, error_code, error_type } = body;
+      const validated = validateOutageSignal(body);
+      if (!validated.ok) {
+        return sendJson(res, 400, { error: validated.error }, rateLimitHeadersFor(agent));
+      }
+      const { service, endpoint, error_code, error_type } = validated.value;
 
-      if (!service || !endpoint || !error_code) {
-        return sendJson(res, 400, {
-          error: 'Missing required telemetry fields: service, endpoint, error_code'
-        });
+      const signalGate = checkSignalRateLimit(agent.id, req.socket?.remoteAddress);
+      if (!signalGate.allowed) {
+        return sendJson(res, 429, {
+          error: `Outage-signal rate limit exceeded: max ${signalGate.limit} signals/hour per agent. Retry after ${signalGate.retry_after_seconds}s.`
+        }, { 'Retry-After': String(signalGate.retry_after_seconds), ...rateLimitHeadersFor(agent) });
       }
 
       const record = recordOutageSignal({
         service_slug: service,
         agent_id: agent.id,
         endpoint,
-        error_code: parseInt(error_code, 10),
+        error_code,
         error_type
       });
 
@@ -1085,6 +1145,16 @@ async function handleRequestInner(req, res, logCtx) {
     }
 
     // 13. Static Frontend Assets Serving
+    // API/discovery misses must be honest 404 JSON, never SPA HTML:
+    // agents can't distinguish a masked miss from success.
+    if (pathname.startsWith('/v1/') || pathname.startsWith('/.well-known/')) {
+      return sendJson(res, 404, {
+        error: `Endpoint not found: ${method} ${pathname}`,
+        hint: 'Use the discovery documents to find available endpoints.',
+        discovery: `${origin}/llms.txt`,
+        openapi: `${origin}/openapi.json`
+      });
+    }
     if (method === 'GET') {
       let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'index.html' : pathname);
 

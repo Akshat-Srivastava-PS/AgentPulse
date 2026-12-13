@@ -196,7 +196,7 @@ test('31. Demo key removal: the old seeded demo key no longer authenticates on a
   assert.strictEqual(res.status, 401);
 });
 
-test('32. Rate-limit headers: present on authenticated responses, absent on public ones', async () => {
+test('32. Rate-limit headers: real state on authenticated responses, free-tier defaults on public ones', async () => {
   const agent = await registerAgent('RateLimitHeaderBot');
 
   const statusRes = await dispatchRequest({
@@ -218,10 +218,14 @@ test('32. Rate-limit headers: present on authenticated responses, absent on publ
   assert.strictEqual(manifestRes.headers.get('x-ratelimit-remaining'), '98',
     'Each counted authenticated request decrements remaining quota');
 
-  // Public, unauthenticated reads carry no rate-limit headers and stay open
+  // Public, unauthenticated reads stay open and uncounted, and carry
+  // rate-limit headers advertising the free-tier quota (100/day) so
+  // agents can plan before identifying themselves.
   const publicRes = await dispatchRequest({ url: '/v1/status/openai' });
   assert.strictEqual(publicRes.status, 200);
-  assert.strictEqual(publicRes.headers.get('x-ratelimit-limit'), undefined);
+  assert.strictEqual(publicRes.headers.get('x-ratelimit-limit'), '100');
+  assert.strictEqual(publicRes.headers.get('x-ratelimit-remaining'), '100');
+  assert.ok(parseInt(publicRes.headers.get('x-ratelimit-reset'), 10) > 0);
 });
 
 test('33. MCP quota: identified tool calls count toward quota and are rejected once exhausted', async () => {

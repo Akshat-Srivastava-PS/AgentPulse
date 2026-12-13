@@ -65,6 +65,84 @@ function rateLimitMessage(state) {
   return `Rate limit exceeded: daily quota of ${state.limit} requests exhausted. Quota resets at ${state.reset_at} (UTC midnight).`;
 }
 
+
+// --- Outage-signal validation + abuse limits (shared by MCP + REST) ---
+// report_outage_signal already requires an identified agent (anonymous
+// signals are rejected below); on top of the daily quota, signals get a
+// dedicated per-agent/IP hourly cap and identical-signal dedupe so one
+// caller cannot manufacture a "cluster" (telemetry needs >=3 distinct
+// agents anyway) or flood the signals table.
+export const SIGNAL_RATE_LIMIT_PER_HOUR = 10;
+const signalWindows = new Map(); // key -> [timestamps ms]
+const recentSignals = new Map(); // dedupe key -> {id, at}
+
+export function validateOutageSignal(args = {}) {
+  const service = typeof args.service === 'string'
+    ? args.service.trim().toLowerCase() : '';
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(service)) {
+    return { ok: false, error: 'Invalid service: expected a service slug (e.g. "stripe").' };
+  }
+  if (!getService(service)) {
+    return { ok: false, error: `Unknown service slug: '${service}'. See GET /v1/services for supported services.` };
+  }
+  const endpoint = typeof args.endpoint === 'string' ? args.endpoint.trim() : '';
+  if (!endpoint || endpoint.length > 200 || /[\u0000-\u001f\u007f]/.test(endpoint)) {
+    return { ok: false, error: 'Invalid endpoint: expected a string of 1-200 chars (e.g. "POST /v1/chat/completions").' };
+  }
+  const errorCode = Number(args.error_code);
+  if (!Number.isInteger(errorCode) || errorCode < 400 || errorCode > 599) {
+    return { ok: false, error: 'Invalid error_code: expected an integer HTTP status 400-599.' };
+  }
+  let errorType = null;
+  if (args.error_type !== undefined && args.error_type !== null) {
+    if (typeof args.error_type !== 'string' || args.error_type.length > 100) {
+      return { ok: false, error: 'Invalid error_type: expected a string of at most 100 chars.' };
+    }
+    errorType = args.error_type.replace(/[\u0000-\u001f\u007f]/g, '').trim() || null;
+  }
+  return { ok: true, value: { service, endpoint, error_code: errorCode, error_type: errorType } };
+}
+
+export function checkSignalRateLimit(agentId, ip) {
+  const now = Date.now();
+  const windowMs = 3600_000;
+  for (const key of [`agent:${agentId}`, ip ? `ip:${ip}` : null].filter(Boolean)) {
+    const hits = (signalWindows.get(key) || []).filter(ts => now - ts < windowMs);
+    if (hits.length >= SIGNAL_RATE_LIMIT_PER_HOUR) {
+      signalWindows.set(key, hits);
+      return {
+        allowed: false,
+        limit: SIGNAL_RATE_LIMIT_PER_HOUR,
+        retry_after_seconds: Math.max(1, Math.ceil((hits[0] + windowMs - now) / 1000))
+      };
+    }
+  }
+  for (const key of [`agent:${agentId}`, ip ? `ip:${ip}` : null].filter(Boolean)) {
+    const hits = (signalWindows.get(key) || []).filter(ts => now - ts < windowMs);
+    hits.push(now);
+    signalWindows.set(key, hits);
+  }
+  return { allowed: true, limit: SIGNAL_RATE_LIMIT_PER_HOUR };
+}
+
+function dedupeSignal(agentId, value) {
+  const key = [agentId, value.service, value.endpoint, value.error_code].join('|');
+  const now = Date.now();
+  const prev = recentSignals.get(key);
+  if (prev && now - prev.at < 5 * 60_000) return prev.id;
+  return null;
+}
+
+function rememberSignal(agentId, value, id) {
+  const key = [agentId, value.service, value.endpoint, value.error_code].join('|');
+  recentSignals.set(key, { id, at: Date.now() });
+  if (recentSignals.size > 1000) {
+    for (const [k, v] of recentSignals) {
+      if (Date.now() - v.at >= 5 * 60_000) recentSignals.delete(k);
+    }
+  }
+}
+
 export const MCP_TOOLS = [
   {
     name: 'check_dependency_health',
@@ -129,7 +207,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'report_outage_signal',
-    description: 'Submit an observed 5xx error spike, timeout, or rate-limit anomaly to crowdsource early outage detection across the agent ecosystem. Requires the calling agent\'s API key (Authorization: Bearer header or api_key argument) — anonymous signals are rejected.',
+    description: 'Submit an observed 5xx error spike, timeout, or rate-limit anomaly to crowdsource early outage detection across the agent ecosystem. Requires the calling agent\'s API key (Authorization: Bearer header or api_key argument) — anonymous signals are rejected. Signals are validated, deduped, and capped at 10/hour per agent.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -246,7 +324,6 @@ export async function executeMcpTool(name, args = {}, context = {}) {
     }
 
     case 'report_outage_signal': {
-      const { service, endpoint, error_code, error_type } = args;
       const agent = resolveAgent();
       if (!agent) {
         // Step 3: writes must be attributable — anonymous signals are rejected.
@@ -264,6 +341,40 @@ export async function executeMcpTool(name, args = {}, context = {}) {
           ]
         };
       }
+      const validated = validateOutageSignal(args);
+      if (!validated.ok) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: validated.error }) }]
+        };
+      }
+      const { service, endpoint, error_code, error_type } = validated.value;
+      const dupId = dedupeSignal(agent.id, validated.value);
+      if (dupId) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              status: 'recorded',
+              signal_id: dupId,
+              deduped: true,
+              message: 'Identical signal already recorded within 5 minutes; not double-counted.'
+            }, null, 2)
+          }]
+        };
+      }
+      const signalGate = checkSignalRateLimit(agent.id, context.ip);
+      if (!signalGate.allowed) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              error: `Outage-signal rate limit exceeded: max ${signalGate.limit} signals/hour per agent. Retry after ${signalGate.retry_after_seconds}s.`
+            })
+          }]
+        };
+      }
       const recorded = recordOutageSignal({
         service_slug: service,
         agent_id: agent.id,
@@ -271,6 +382,7 @@ export async function executeMcpTool(name, args = {}, context = {}) {
         error_code,
         error_type
       });
+      rememberSignal(agent.id, validated.value, recorded.id);
       // Step 2 telemetry loop: fire-and-forget trigger evaluation, same as
       // the REST path — never blocks or breaks the tool response.
       scheduleTelemetryEvaluation(service);
@@ -355,7 +467,7 @@ export async function handleMcpRequest(req, body = {}) {
           }
         };
       }
-      const result = await executeMcpTool(toolName, toolArgs, { agent: gate.agent });
+      const result = await executeMcpTool(toolName, toolArgs, { agent: gate.agent, ip: req.socket?.remoteAddress });
       return {
         status: 200,
         headers: gate.headers,
@@ -444,7 +556,7 @@ export async function handleMcpRequest(req, body = {}) {
       };
     }
     try {
-      const result = await executeMcpTool(name, toolArgs || {}, { agent: gate.agent });
+      const result = await executeMcpTool(name, toolArgs || {}, { agent: gate.agent, ip: req.socket?.remoteAddress });
       return {
         status: 200,
         headers: gate.headers,

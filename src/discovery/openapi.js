@@ -34,6 +34,27 @@ const RATE_LIMITED_RESPONSE = {
   }
 };
 
+
+// Actual error shape returned by src/server.js: { error: string }
+// (500s also carry message). Documented as-is — not RFC 9457.
+function errorResponse(description) {
+  return {
+    description,
+    content: {
+      'application/json': {
+        schema: {
+          type: 'object',
+          properties: {
+            error: { type: 'string' },
+            message: { type: 'string', description: 'Present on 500 responses' }
+          },
+          required: ['error']
+        }
+      }
+    }
+  };
+}
+
 export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
   return {
     openapi: '3.1.0',
@@ -61,18 +82,21 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/llms.txt': {
         get: {
           summary: 'Agent Discovery Map',
+          operationId: 'getLlmsTxt',
           description: 'Plain-text Markdown map of capabilities, rate limits, and tool endpoints formatted to the llms.txt standard.',
           responses: {
             '200': {
               description: 'Discovery map markdown',
               content: { 'text/plain': { schema: { type: 'string' } } }
-            }
+            },
+            '500': errorResponse('Internal server error')
           }
         }
       },
       '/v1/agents/register': {
         post: {
           summary: 'Zero-CAPTCHA Self-Serve Agent Onboarding',
+          operationId: 'registerAgent',
           description: 'Registers an autonomous AI agent or bot and instantly issues a free-tier API key (100 req/day).',
           requestBody: {
             required: true,
@@ -116,6 +140,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/agents/me/dependencies': {
         get: {
           summary: 'Get My Dependency Manifest',
+          operationId: 'getMyDependencies',
           description: 'Returns the authenticated agent\'s stored dependency manifest (services + optional package/version pins + optional declared endpoints) used for "affected code" answers.',
           security: [{ bearerAuth: [] }],
           responses: {
@@ -154,6 +179,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         },
         put: {
           summary: 'Replace My Dependency Manifest',
+          operationId: 'replaceMyDependencies',
           description: 'Replace-all update of the authenticated agent\'s dependency manifest. Service slugs are validated against the monitored catalog; an unknown slug rejects the whole update with 400. An empty array clears the manifest. Each entry may declare `endpoints` — the operations the agent actually calls, as "METHOD /path" or "/path" strings (a declared path also covers its subpaths). When endpoints are declared, impact verdicts, the scope=mine feed, and change.detected webhooks only count breaking changes on matching operations for that service; entries without endpoints keep service-level relevance. Changes recorded before structured locations existed (location null) always count.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -197,6 +223,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/billing/webhook': {
         post: {
           summary: 'Stripe Billing Webhook',
+          operationId: 'receiveStripeBillingWebhook',
           description: 'Receives Stripe events for Payment Link checkouts. Authenticated by the `Stripe-Signature` header (HMAC-SHA256 over `<timestamp>.<raw body>`, keyed with STRIPE_WEBHOOK_SECRET) — NOT by an AgentPulse API key, and never quota-counted. `checkout.session.completed` (client_reference_id = agent id) joined with `customer.subscription.created/updated` (metadata.tier) activates the paid plan on the agent; `customer.subscription.deleted` (or a canceled/unpaid/expired status) downgrades it back to free_verified. Events are deduped by event id. Returns 503 when billing is not configured.',
           responses: {
             '200': { description: 'Event received (also returned for duplicates, with `duplicate: true`)' },
@@ -208,6 +235,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/agents/me/plan': {
         get: {
           summary: 'Get My Plan & Pricing Catalog',
+          operationId: 'getMyPlan',
           description: 'Returns the authenticated agent\'s current tier, daily quota, requests used today and remaining, plus the full plan catalog (free_verified 100/day free; pro 10,000/day $29/mo; team 50,000/day $99/mo). When Stripe Payment Links are configured, each paid plan entry carries a per-agent `checkout_url` (the plan\'s payment link plus `client_reference_id=<agent id>`) and paying activates the plan automatically via POST /v1/billing/webhook; otherwise `checkout_url` is null and paid plans are activated by the operator after purchase. Reading your plan does not consume quota.',
           security: [{ bearerAuth: [] }],
           responses: {
@@ -255,6 +283,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/agents/me/webhooks': {
         post: {
           summary: 'Create a Webhook Subscription',
+          operationId: 'createWebhook',
           description: 'Registers a webhook for incident and breaking-change alerts (Step 4). Events: `incident.created`, `incident.resolved`, `change.detected` (default: all). `services` optionally restricts delivery to those service slugs (omit/null = all services; set it to your manifest services to get only alerts for your stack). The URL must be https:// — http:// is accepted only for localhost / 127.0.0.1 for development. The response includes the webhook `secret` — shown ONLY in this create response — used to verify the `X-AgentPulse-Signature: sha256=<HMAC-SHA256 hex of the raw request body, keyed with the secret>` header sent with every delivery. Deliveries are POSTed JSON `{ id, type, created_at, data }` with `X-AgentPulse-Event` and `X-AgentPulse-Delivery` headers, a 5s timeout, and up to 3 attempts (backoff via WEBHOOK_RETRY_DELAYS_MS). Counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -308,6 +337,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         },
         get: {
           summary: 'List My Webhooks',
+          operationId: 'listWebhooks',
           description: 'Lists the authenticated agent\'s webhook subscriptions. Secrets are never included in list responses.',
           security: [{ bearerAuth: [] }],
           responses: {
@@ -335,6 +365,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/agents/me/webhooks/{id}': {
         delete: {
           summary: 'Delete a Webhook Subscription',
+          operationId: 'deleteWebhook',
           description: 'Deletes one of the authenticated agent\'s webhooks (404 if it does not exist or belongs to another agent). Its delivery log is removed with it. No further deliveries are sent.',
           security: [{ bearerAuth: [] }],
           parameters: [
@@ -351,6 +382,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/agents/me/webhooks/{id}/deliveries': {
         get: {
           summary: 'Webhook Delivery Log',
+          operationId: 'listWebhookDeliveries',
           description: 'Returns the 20 most recent delivery attempts for one of the authenticated agent\'s webhooks: status (pending/delivered/failed), attempt count, last HTTP status code, and last error.',
           security: [{ bearerAuth: [] }],
           parameters: [
@@ -398,6 +430,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/status/{service}': {
         get: {
           summary: 'Single Service Status & Incident Query',
+          operationId: 'getServiceStatus',
           description: 'Returns current health, active incidents, affected regions/scope, and recommended fallback action in < 150 tokens. Supports If-None-Match (304 Not Modified). Quota (Step 3): unauthenticated calls are open and uncounted; authenticated calls count toward the daily quota, except conditional requests answered 304, which never consume quota and are never blocked.',
           parameters: [
             {
@@ -462,6 +495,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/preflight': {
         post: {
           summary: 'Batch Dependency Preflight Check',
+          operationId: 'runPreflight',
           description: 'Agent sends an array of dependencies before running a toolchain or workflow; receives a single pass/degraded/block verdict. When the caller is authenticated and has a stored dependency manifest (PUT /v1/agents/me/dependencies), each requested service that is in the manifest also carries a compact `impact` verdict: { affected, incident_ids, change_ids, reason } — affected means an active incident or a breaking change detected in the last 90 days touches that service. Authenticated calls count toward the daily quota (429 when exhausted); unauthenticated calls are open and uncounted but carry no impact verdicts.',
           requestBody: {
             required: true,
@@ -510,6 +544,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/changes': {
         get: {
           summary: 'Delta Feed of Breaking Changes & Deprecations',
+          operationId: 'listBreakingChanges',
           description: 'Returns API, SDK, and schema deprecations detected since an ISO 8601 timestamp checkpoint. Each change object includes a `playbook_url` (Step 6) pointing at GET /v1/changes/{id}/playbook, its generated migration playbook.',
           parameters: [
             {
@@ -560,6 +595,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/changes/{id}/playbook': {
         get: {
           summary: 'Migration Playbook for a Breaking Change',
+          operationId: 'getChangePlaybook',
           description: 'Returns a structured, machine-readable migration playbook generated from the change\'s own fields (Step 6): { change_id, service, kind, summary, steps: [{ action, detail, code_example? }], effort_estimate (low|medium|high), risk_notes }. The kind is the fine-grained spec-diff kind for schema_diff changes (removed_operation, parameter_now_required, removed_response_property, ...) recovered from the recorded diff summary, or the stored change_type for deprecations / rate-limit changes. Code examples are generic fetch-style templates built only from the change\'s operation, path, and parameter/property names — no vendor facts are invented. Public read, like the changes feed; every change in GET /v1/changes carries a playbook_url pointing here.',
           parameters: [
             { name: 'id', in: 'path', required: true, schema: { type: 'string', example: 'bc_spec_0123456789abcdef' }, description: 'Breaking change id from GET /v1/changes' }
@@ -613,6 +649,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/services': {
         get: {
           summary: 'List All Monitored Services',
+          operationId: 'listServices',
           description: 'Returns full list of services, categories, last measured latency, and current health status.',
           responses: {
             '200': {
@@ -628,13 +665,15 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
                   }
                 }
               }
-            }
+            },
+            '500': errorResponse('Internal server error')
           }
         }
       },
       '/v1/incidents': {
         get: {
           summary: 'List Incidents',
+          operationId: 'listIncidents',
           description: 'Returns active and recent historical incidents across cloud providers.',
           parameters: [
             {
@@ -658,13 +697,15 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
                   }
                 }
               }
-            }
+            },
+            '500': errorResponse('Internal server error')
           }
         }
       },
       '/v1/telemetry/report': {
         post: {
           summary: 'Crowdsourced Outage Telemetry Report',
+          operationId: 'reportOutageSignal',
           description: 'Submit an observed 5xx error spike, timeout, or rate-limit anomaly. Reports are recorded and aggregated per service: when reports cluster (by default at least 5 reports from at least 3 distinct agents within 15 minutes), AgentPulse runs an out-of-cycle re-check of the provider\'s published OpenAPI spec, and raises a "behaviour changed, spec didn\'t" incident when the spec is unchanged. Step 3: a valid API key is required (writes must be attributable to an agent) and the report counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -695,6 +736,7 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/synthetic/probe': {
         post: {
           summary: 'Trigger a Synthetic Health Probe',
+          operationId: 'triggerSyntheticProbe',
           description: 'Manually runs one synthetic probe against a service and records the result. Step 3: requires a valid API key (the trigger writes probe data) and counts toward the daily quota.',
           security: [{ bearerAuth: [] }],
           requestBody: {
@@ -720,18 +762,21 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
       '/v1/stream': {
         get: {
           summary: 'Server-Sent Events (SSE) Live Feed',
+          operationId: 'streamEvents',
           description: 'Real-time event stream broadcasting status updates, new incidents, resolutions, and probe updates.',
           responses: {
             '200': {
               description: 'SSE stream',
               content: { 'text/event-stream': { schema: { type: 'string' } } }
-            }
+            },
+            '500': errorResponse('Internal server error (before the stream opens)')
           }
         }
       },
       '/mcp': {
         post: {
           summary: 'Stateless Streamable HTTP MCP Server',
+          operationId: 'invokeMcp',
           description: 'Model Context Protocol endpoint supporting check_dependency_health, lookup_breaking_changes, get_service_status, get_my_impact, and report_outage_signal via JSON-RPC 2.0 or Mcp-Method/Mcp-Name headers. Send Authorization: Bearer <api_key> to identify the calling agent: check_dependency_health then enriches manifest services with impact verdicts, and get_my_impact returns affected verdicts for the caller\'s whole manifest. Step 3: identified callers\' tool calls count toward the daily quota (429 with a JSON-RPC -32029 error when exhausted); report_outage_signal requires an identified caller (anonymous signals are rejected with a tool-level error). Anonymous read tools stay open.',
           responses: {
             '200': { description: 'MCP JSON-RPC response or streamable tool output', headers: RATE_LIMIT_HEADERS },
