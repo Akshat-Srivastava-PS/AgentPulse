@@ -866,9 +866,11 @@ export function generateOpenApiSchema(origin = 'https://agentpulse.dev') {
         post: {
           summary: 'Stateless Streamable HTTP MCP Server',
           operationId: 'invokeMcp',
+          parameters: [IDEMPOTENCY_KEY_PARAMETER],
           description: 'Model Context Protocol endpoint supporting check_dependency_health, lookup_breaking_changes, get_service_status, get_my_impact, and report_outage_signal via JSON-RPC 2.0 or Mcp-Method/Mcp-Name headers. Send Authorization: Bearer <api_key> to identify the calling agent: check_dependency_health then enriches manifest services with impact verdicts, and get_my_impact returns affected verdicts for the caller\'s whole manifest. Step 3: identified callers\' tool calls count toward the daily quota (429 with a JSON-RPC -32029 error when exhausted); report_outage_signal requires an identified caller (anonymous signals are rejected with a tool-level error). Anonymous read tools stay open.',
           responses: {
-            '200': { description: 'MCP JSON-RPC response or streamable tool output', headers: RATE_LIMIT_HEADERS },
+            '200': { description: 'MCP JSON-RPC response or streamable tool output', headers: { ...RATE_LIMIT_HEADERS, ...IDEMPOTENCY_REPLAYED_HEADER } },
+            '409': IDEMPOTENCY_CONFLICT_RESPONSE,
             '429': RATE_LIMITED_RESPONSE
           }
         }

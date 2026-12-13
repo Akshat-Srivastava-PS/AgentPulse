@@ -417,7 +417,12 @@ const IDEMPOTENT_WRITES = new Set([
   'POST /v1/agents/me/webhooks',
   'POST /v1/preflight',
   'POST /v1/telemetry/report',
-  'POST /v1/synthetic/probe'
+  'POST /v1/synthetic/probe',
+  // MCP tool calls: the fingerprint covers the JSON-RPC body, so a
+  // retried tools/call (e.g. report_outage_signal) replays its stored
+  // JSON-RPC response instead of re-executing. Notifications (202,
+  // empty body) are never stored.
+  'POST /mcp'
 ]);
 
 /**

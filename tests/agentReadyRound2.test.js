@@ -270,7 +270,8 @@ test('openapi: idempotency + pagination documented on the right operations', asy
     ['/v1/agents/me/webhooks', 'post'],
     ['/v1/preflight', 'post'],
     ['/v1/telemetry/report', 'post'],
-    ['/v1/synthetic/probe', 'post']
+    ['/v1/synthetic/probe', 'post'],
+    ['/mcp', 'post']
   ];
   for (const [path, method] of writes) {
     const op = spec.paths[path][method];
@@ -293,4 +294,31 @@ test('openapi: idempotency + pagination documented on the right operations', asy
       assert.ok(props[field], `${path} 200 schema has ${field}`);
     }
   }
+});
+
+test('idempotency: MCP tools/call replays instead of re-executing', async () => {
+  const agent = await registerAgent('McpIdemBot');
+  const key = crypto.randomUUID();
+  const headers = {
+    authorization: `Bearer ${agent.api_key}`,
+    'idempotency-key': key
+  };
+  const body = {
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: {
+      name: 'report_outage_signal',
+      arguments: { service: 'stripe', endpoint: 'POST /v1/payment_intents', error_code: 502 }
+    }
+  };
+
+  const first = await dispatchRequest({ method: 'POST', url: '/mcp', headers, body });
+  assert.strictEqual(first.status, 200);
+  const firstBody = await first.text();
+
+  const retry = await dispatchRequest({ method: 'POST', url: '/mcp', headers, body });
+  assert.strictEqual(retry.status, 200);
+  assert.strictEqual(retry.headers.get('idempotency-replayed'), 'true');
+  assert.strictEqual(await retry.text(), firstBody);
 });
