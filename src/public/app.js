@@ -15,6 +15,18 @@ let servicesUnavailable = false;
 // counts are never invented or carried over from a previous load.
 let incidentCountsByService = null;
 
+// Provider, API, SSE, and user-supplied strings are data, never markup.
+// Escape every such value before it reaches an innerHTML template.
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[char]));
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   setupTabNavigation();
   setupFilterButtons();
@@ -30,9 +42,10 @@ function showToast(message, type = 'info') {
   if (!container) return;
 
   const toast = document.createElement('div');
-  toast.className = `toast toast-${type}`;
-  const icon = type === 'success' ? '✅' : (type === 'error' ? '❌' : '⚡');
-  toast.innerHTML = `<span>${icon}</span><span>${message}</span>`;
+  const safeType = ['success', 'error', 'info'].includes(type) ? type : 'info';
+  toast.className = `toast toast-${safeType}`;
+  const icon = safeType === 'success' ? '✅' : (safeType === 'error' ? '❌' : '⚡');
+  toast.innerHTML = `<span>${icon}</span><span>${escapeHtml(message)}</span>`;
 
   container.appendChild(toast);
 
@@ -187,7 +200,11 @@ function renderServicesList() {
     card.className = `service-card ${service.slug === selectedServiceSlug ? 'selected' : ''}`;
     card.dataset.slug = service.slug;
 
-    const statusClass = service.current_status || 'operational';
+    const rawStatus = String(service.current_status || 'operational');
+    const statusClass = ['operational', 'degraded', 'outage', 'unknown'].includes(rawStatus)
+      ? rawStatus
+      : 'unknown';
+    const latency = Number(service.latency_ms);
 
     const incidentCount = incidentCountsByService
       ? (incidentCountsByService.get(service.slug) || 0)
@@ -200,16 +217,16 @@ function renderServicesList() {
       <div class="service-top">
         <div class="service-name">
           <span>${getServiceIcon(service.category)}</span>
-          ${service.name}
+          ${escapeHtml(service.name)}
         </div>
         <span class="status-badge ${statusClass}">
-          ${statusClass}
+          ${escapeHtml(rawStatus)}
         </span>
       </div>
       <div class="service-meta">
-        <span>${service.latency_ms ? service.latency_ms.toFixed(1) + 'ms' : '—'}</span>
+        <span>${Number.isFinite(latency) && latency > 0 ? latency.toFixed(1) + 'ms' : '—'}</span>
         ${incidentBadge}
-        <span class="etag-tag">${service.etag || 'W/"live"'}</span>
+        <span class="etag-tag">${escapeHtml(service.etag || 'W/"live"')}</span>
       </div>
     `;
 
@@ -352,8 +369,8 @@ function renderPreflightDependencies() {
     const isChecked = defaultChecked.includes(s.slug);
     label.className = `dep-checkbox-label ${isChecked ? 'checked' : ''}`;
     label.innerHTML = `
-      <input type="checkbox" id="dep-${s.slug}" value="${s.slug}" ${isChecked ? 'checked' : ''}>
-      <span>${s.name.split(' ')[0]}</span>
+      <input type="checkbox" id="dep-${escapeHtml(s.slug)}" value="${escapeHtml(s.slug)}" ${isChecked ? 'checked' : ''}>
+      <span>${escapeHtml(String(s.name || '').split(' ')[0])}</span>
     `;
 
     const input = label.querySelector('input');
@@ -608,9 +625,9 @@ function appendStreamLog(type, msg) {
   const entry = document.createElement('div');
   entry.className = 'log-entry';
   entry.innerHTML = `
-    <span class="log-time">[${now}]</span>
-    <span class="log-event">${type}</span>
-    <span class="log-msg">${msg}</span>
+    <span class="log-time">[${escapeHtml(now)}]</span>
+    <span class="log-event">${escapeHtml(type)}</span>
+    <span class="log-msg">${escapeHtml(msg)}</span>
   `;
 
   container.appendChild(entry);
