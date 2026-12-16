@@ -74,6 +74,33 @@ export function hashSpecText(rawText) {
   return crypto.createHash('sha256').update(String(rawText)).digest('hex');
 }
 
+// Default poll cadence: 6 hours. Specs change rarely, and each cycle
+// fetches ~15 large documents; on a small instance an hourly cycle is
+// needless load. Override with SPEC_DIFF_POLL_INTERVAL_MS.
+export const DEFAULT_SPEC_DIFF_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+// Pause between specs within one cycle so fetching/parsing/diffing never
+// runs back-to-back in a burst that starves the event loop (and with it
+// health checks). Override with SPEC_DIFF_STAGGER_MS.
+export const DEFAULT_SPEC_DIFF_STAGGER_MS = 2000;
+
+// Hard cap on a single spec document. The largest tracked specs are
+// ~10-15 MB; anything far beyond that is a bad/hostile payload, and
+// parsing it would spike memory on a small instance. Override with
+// SPEC_MAX_BYTES.
+export const DEFAULT_SPEC_MAX_BYTES = 32 * 1024 * 1024;
+
+function envInt(name, fallback) {
+  const value = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+export function getSpecMaxBytes() {
+  return envInt('SPEC_MAX_BYTES', DEFAULT_SPEC_MAX_BYTES);
+}
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
 // Max depth for recursive schema walking (nested properties, array items,
 // allOf branches). Pathological or circular schemas are cut off here and by
 // the $ref chain guard in objectChildView().
@@ -466,26 +493,37 @@ export function processFetchedSpec(serviceSlug, specUrl, rawText) {
     return result;
   }
 
+  const text = String(rawText ?? '');
+  const maxBytes = getSpecMaxBytes();
+  if (text.length > maxBytes) {
+    console.warn(`[SpecDiff] ${serviceSlug}: spec at ${specUrl} is ${text.length} bytes, over the ${maxBytes}-byte cap (skipping)`);
+    result.error = 'spec_too_large';
+    return result;
+  }
+
+  // Hash the raw text and compare against the stored snapshot BEFORE
+  // parsing: an unchanged spec (the overwhelmingly common case) must not
+  // cost a multi-MB JSON.parse + diff on the event loop.
+  const specHash = hashSpecText(text);
+  const latest = getLatestSpecSnapshot(serviceSlug, specUrl);
+
+  if (latest && latest.spec_hash === specHash) {
+    return result; // unchanged — no parse, no diff
+  }
+
   let spec;
   try {
-    spec = JSON.parse(rawText);
+    spec = JSON.parse(text);
   } catch (err) {
     console.warn(`[SpecDiff] ${serviceSlug}: spec at ${specUrl} is not valid JSON (skipping): ${err.message}`);
     result.error = 'invalid_json';
     return result;
   }
 
-  const specHash = hashSpecText(rawText);
-  const latest = getLatestSpecSnapshot(serviceSlug, specUrl);
-
-  if (latest && latest.spec_hash === specHash) {
-    return result; // unchanged
-  }
-
   result.changed = true;
 
   if (!latest) {
-    saveSpecSnapshot({ service_slug: serviceSlug, spec_url: specUrl, spec_hash: specHash, spec_json: rawText });
+    saveSpecSnapshot({ service_slug: serviceSlug, spec_url: specUrl, spec_hash: specHash, spec_json: text });
     result.baseline = true;
     return result;
   }
@@ -524,7 +562,7 @@ export function processFetchedSpec(serviceSlug, specUrl, rawText) {
     result.baseline = true;
   }
 
-  saveSpecSnapshot({ service_slug: serviceSlug, spec_url: specUrl, spec_hash: specHash, spec_json: rawText });
+  saveSpecSnapshot({ service_slug: serviceSlug, spec_url: specUrl, spec_hash: specHash, spec_json: text });
   return result;
 }
 
@@ -561,11 +599,20 @@ export async function pollSpecService(serviceSlug, fetchImpl = globalThis.fetch)
   }
 }
 
-/** Polls every registered spec sequentially. Never throws. */
-export async function pollAllSpecDiffs(fetchImpl = globalThis.fetch) {
+/**
+ * Polls every registered spec sequentially, pausing between specs so a
+ * cycle never fetches/parses/diffs back-to-back in one burst. The pause
+ * (SPEC_DIFF_STAGGER_MS, default 2s) yields the event loop to request
+ * handling and health checks. Never throws.
+ */
+export async function pollAllSpecDiffs(fetchImpl = globalThis.fetch, options = {}) {
+  const staggerMs = options.staggerMs ?? envInt('SPEC_DIFF_STAGGER_MS', DEFAULT_SPEC_DIFF_STAGGER_MS);
+  const sleepImpl = options.sleepImpl || sleep;
+  const slugs = Object.keys(getSpecRegistry());
   const results = [];
-  for (const slug of Object.keys(getSpecRegistry())) {
-    const result = await pollSpecService(slug, fetchImpl);
+  for (let i = 0; i < slugs.length; i++) {
+    if (i > 0 && staggerMs > 0) await sleepImpl(staggerMs);
+    const result = await pollSpecService(slugs[i], fetchImpl);
     if (result) results.push(result);
   }
   return results;
@@ -575,7 +622,7 @@ export async function pollAllSpecDiffs(fetchImpl = globalThis.fetch) {
 
 let pollerInterval = null;
 
-export function startSpecDiffPoller(intervalMs = 3600000) {
+export function startSpecDiffPoller(intervalMs = DEFAULT_SPEC_DIFF_INTERVAL_MS) {
   if (pollerInterval) return;
   console.log(`[SpecDiff] Started scheduled polling every ${Math.round(intervalMs / 1000)}s`);
   setTimeout(() => { pollAllSpecDiffs().catch(() => {}); }, 15000);

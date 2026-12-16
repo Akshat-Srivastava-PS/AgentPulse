@@ -569,6 +569,18 @@ export async function handleRequest(req, res) {
     pathname = new URL(req.url, 'http://localhost').pathname;
   } catch { /* keep raw path */ }
 
+  // Liveness probe: answered before auth, logging, rate limiting, and any
+  // database access, so platform health checks stay fast and truthful
+  // even while pollers are busy. Point Render's health-check path here.
+  const reqMethod = (req.method || 'GET').toUpperCase();
+  if (pathname === '/healthz' && (reqMethod === 'GET' || reqMethod === 'HEAD')) {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    return res.end(reqMethod === 'HEAD' ? undefined : JSON.stringify({ status: 'ok' }));
+  }
+
   const logCtx = {
     shouldLog: pathname.startsWith('/v1/') && !pathname.startsWith('/v1/admin') && !pathname.startsWith('/v1/billing'),
     logged: false,

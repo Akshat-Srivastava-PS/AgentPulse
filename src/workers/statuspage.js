@@ -25,10 +25,11 @@ import { normalizeSeverity, generateAgentHint } from '../engine/normalizer.js';
 
 /**
  * Service slug -> Atlassian Statuspage base URL.
- * Stripe is included behind the same generic mechanism: status.stripe.com is
- * Stripe's own status system, and if it does not answer with a
- * Statuspage-shaped summary payload the poll for that service is logged and
- * skipped like any other failure.
+ * Stripe's human-facing status page is status.stripe.com, but that host
+ * does not serve a Statuspage-shaped summary (its /api/v2/summary.json is
+ * a 404 HTML page, so every poll was logged and skipped). The machine
+ * feed lives at www.stripestatus.com, verified live to return valid
+ * Statuspage summary JSON — that is the base polled here.
  * Override at runtime with STATUSPAGE_SOURCES_JSON, e.g.
  *   STATUSPAGE_SOURCES_JSON='{"openai":"https://status.openai.com"}'
  */
@@ -36,7 +37,7 @@ export const STATUSPAGE_REGISTRY = {
   openai: 'https://status.openai.com',
   anthropic: 'https://status.anthropic.com',
   github: 'https://www.githubstatus.com',
-  stripe: 'https://status.stripe.com',
+  stripe: 'https://www.stripestatus.com',
   supabase: 'https://status.supabase.com',
   vercel: 'https://www.vercel-status.com',
   cloudflare: 'https://www.cloudflarestatus.com',
